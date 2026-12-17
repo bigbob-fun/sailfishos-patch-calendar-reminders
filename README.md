@@ -131,6 +131,8 @@ Same steps for [contactsd](https://github.com/sailfishos/contactsd), from commit
 
 ## See also
 
+[Topic on the Sailfish OS forum](https://forum.sailfishos.org/t/37937): questions and feedback.
+
 [Birthdays: date and age on the home screen](https://github.com/bigbob-fun/sailfishos-patch-calendar-birthday-age): my other patch, for the Calendar widget of the Events view. They are independent and work together.
 
 ## Licence
