@@ -1,0 +1,11 @@
+{
+  "name": "bigbob.fun-calendar-birthday-reminder",
+  "display_name": "Calendar reminders: sound, snooze, birthdays (bigbob.fun)",
+  "description": "Adds to the stock Calendar app and alarm screen: sound, snooze interval and last ring of the day for each calendar, overridable for each event; birth date, age and photo in the birthday details; swipe down to snooze, up to stop. Birthday reminders also need the contactsd and mkcal packages from the GitHub page.",
+  "category": "other",
+  "author": "bigbob",
+  "version": "1.3.4",
+  "compatible": [
+    "5.2.0.22"
+  ]
+}

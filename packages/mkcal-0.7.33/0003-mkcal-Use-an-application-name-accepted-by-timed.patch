@@ -1,0 +1,26 @@
+From 874634bfcc0ab41b7f7ea539f749ba86804840c3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Thu, 17 Dec 2026 14:39:53 +0100
+Subject: [PATCH 3/4] [mkcal] Use an application name accepted by timed
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/alarmhandler.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/alarmhandler.cpp b/src/alarmhandler.cpp
+index 08efbac..462d443 100644
+--- a/src/alarmhandler.cpp
++++ b/src/alarmhandler.cpp
+@@ -203,7 +203,7 @@ static void addAlarms(Timed::Event::List *events, QMap<QString, int> *snoozes,
+         QString application = QStringLiteral("libextendedkcal");
+         const int snooze = alarm->repeatCount() > 0 ? alarm->snoozeTime().asSeconds() : 0;
+         if (snooze >= 60) {
+-            application += QStringLiteral(".snooze.%1").arg(snooze);
++            application += QStringLiteral("_snooze_%1").arg(snooze);
+             snoozes->insert(application, snooze);
+         }
+         e.setAttribute("APPLICATION", application);
+-- 
+2.50.1
+

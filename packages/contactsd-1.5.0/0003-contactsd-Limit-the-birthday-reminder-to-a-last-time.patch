@@ -1,0 +1,119 @@
+From b76bf21cc985aafeeafac2ab667b667424cc8363 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Thu, 17 Dec 2026 14:48:38 +0100
+Subject: [PATCH 3/3] [contactsd] Limit the birthday reminder to a last time of
+ the day
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/birthday/cdbirthdaycalendar.cpp   | 10 ++++++----
+ plugins/birthday/cdbirthdaycalendar.h     |  4 +++-
+ plugins/birthday/cdbirthdaycontroller.cpp | 11 +++++++++++
+ plugins/birthday/cdbirthdaycontroller.h   |  1 +
+ 4 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/plugins/birthday/cdbirthdaycalendar.cpp b/plugins/birthday/cdbirthdaycalendar.cpp
+index fcb4ef2..b1df4d1 100644
+--- a/plugins/birthday/cdbirthdaycalendar.cpp
++++ b/plugins/birthday/cdbirthdaycalendar.cpp
+@@ -53,7 +53,10 @@ static BirthdayReminder eventReminder(const KCalendarCore::Event::Ptr &event)
+     foreach (const KCalendarCore::Alarm::Ptr alarm, event->alarms()) {
+         if (alarm->enabled()) {
+             reminder.time = alarm->startOffset().asSeconds();
+-            reminder.snooze = alarm->repeatCount() > 0 ? alarm->snoozeTime().asSeconds() : 0;
++            if (alarm->repeatCount() > 0) {
++                reminder.snooze = alarm->snoozeTime().asSeconds();
++                reminder.repeat = alarm->repeatCount();
++            }
+             break;
+         }
+     }
+@@ -284,10 +287,9 @@ void CDBirthdayCalendar::updateBirthday(const QContact &contact)
+         KCalendarCore::Alarm::Ptr alarm = event->newAlarm();
+         alarm->setDisplayAlarm(event->summary());
+         alarm->setStartOffset(KCalendarCore::Duration(mReminder.time));
+-        if (mReminder.snooze > 0) {
+-            // The snooze time is stored only along with a repeat count
++        if (mReminder.snooze > 0 && mReminder.repeat > 0) {
+             alarm->setSnoozeTime(KCalendarCore::Duration(mReminder.snooze));
+-            alarm->setRepeatCount(1);
++            alarm->setRepeatCount(mReminder.repeat);
+         }
+         alarm->setEnabled(true);
+     }
+diff --git a/plugins/birthday/cdbirthdaycalendar.h b/plugins/birthday/cdbirthdaycalendar.h
+index d78bcb4..c3ba0c3 100644
+--- a/plugins/birthday/cdbirthdaycalendar.h
++++ b/plugins/birthday/cdbirthdaycalendar.h
+@@ -39,10 +39,12 @@ struct BirthdayReminder
+     int time = -1;
+     //! Seconds between two rings when the user asks to be reminded later, 0 for the system default.
+     int snooze = 0;
++    //! Number of rings after the first one, when the reminder is not answered.
++    int repeat = 0;
+ 
+     bool operator==(const BirthdayReminder &other) const
+     {
+-        return time == other.time && (time < 0 || snooze == other.snooze);
++        return time == other.time && (time < 0 || (snooze == other.snooze && repeat == other.repeat));
+     }
+     bool operator!=(const BirthdayReminder &other) const { return !(*this == other); }
+ };
+diff --git a/plugins/birthday/cdbirthdaycontroller.cpp b/plugins/birthday/cdbirthdaycontroller.cpp
+index 4f350c9..7352349 100644
+--- a/plugins/birthday/cdbirthdaycontroller.cpp
++++ b/plugins/birthday/cdbirthdaycontroller.cpp
+@@ -51,6 +51,7 @@ const int UPDATE_TIMEOUT = 1000; // ms
+ 
+ const int DEFAULT_REMINDER_TIME = 10 * 60; // minutes after midnight
+ const int MINUTES_PER_DAY = 24 * 60;
++const int DEFAULT_REMINDER_LAST = 22 * 60; // no ring later than this, minutes after midnight
+ 
+ template<typename DetailType>
+ QContactDetailFilter detailFilter(int field = -1)
+@@ -78,6 +79,7 @@ CDBirthdayController::CDBirthdayController(QObject *parent)
+     , mReminderEnabledConf(QStringLiteral("/org/nemomobile/contacts/birthday_reminder_enabled"))
+     , mReminderTimeConf(QStringLiteral("/org/nemomobile/contacts/birthday_reminder_time"))
+     , mReminderSnoozeConf(QStringLiteral("/org/nemomobile/contacts/birthday_reminder_snooze"))
++    , mReminderLastConf(QStringLiteral("/org/nemomobile/contacts/birthday_reminder_last"))
+     , mSyncMode(Incremental)
+     , mUpdateAllPending(false)
+ {
+@@ -91,6 +93,7 @@ CDBirthdayController::CDBirthdayController(QObject *parent)
+     connect(&mReminderEnabledConf, SIGNAL(valueChanged()), &mReminderTimer, SLOT(start()));
+     connect(&mReminderTimeConf, SIGNAL(valueChanged()), &mReminderTimer, SLOT(start()));
+     connect(&mReminderSnoozeConf, SIGNAL(valueChanged()), &mReminderTimer, SLOT(start()));
++    connect(&mReminderLastConf, SIGNAL(valueChanged()), &mReminderTimer, SLOT(start()));
+ 
+     connect(&mManager, &QContactManager::contactsAdded,
+             this, &CDBirthdayController::contactsChanged);
+@@ -132,6 +135,14 @@ BirthdayReminder CDBirthdayController::configuredReminder() const
+     minutes = mReminderSnoozeConf.value(0).toInt(&ok);
+     if (ok && minutes > 0 && minutes < MINUTES_PER_DAY) {
+         reminder.snooze = minutes * 60;
++
++        int last = mReminderLastConf.value(DEFAULT_REMINDER_LAST).toInt(&ok);
++        if (!ok || last < 0 || last >= MINUTES_PER_DAY) {
++            last = DEFAULT_REMINDER_LAST;
++        }
++        // At least one, as the snooze time is stored only along with a repeat count.
++        // The alarm dialog is the one refusing to ring again after the last time.
++        reminder.repeat = qMax(1, (last * 60 - reminder.time) / reminder.snooze);
+     }
+     return reminder;
+ }
+diff --git a/plugins/birthday/cdbirthdaycontroller.h b/plugins/birthday/cdbirthdaycontroller.h
+index 616195b..5e8a821 100644
+--- a/plugins/birthday/cdbirthdaycontroller.h
++++ b/plugins/birthday/cdbirthdaycontroller.h
+@@ -83,6 +83,7 @@ private:
+     MDConfItem mReminderEnabledConf;
+     MDConfItem mReminderTimeConf;
+     MDConfItem mReminderSnoozeConf;
++    MDConfItem mReminderLastConf;
+     SyncMode mSyncMode;
+     bool mUpdateAllPending;
+ };
+-- 
+2.50.1
+

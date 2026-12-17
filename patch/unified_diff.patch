@@ -1,0 +1,1480 @@
+--- a/usr/share/jolla-calendar/pages/SettingsPage.qml
++++ b/usr/share/jolla-calendar/pages/SettingsPage.qml
+@@ -3,10 +3,561 @@
+ import org.nemomobile.calendar 1.0
+ import Calendar.notebookSortModel 1.0
+ import Sailfish.Calendar 1.0
++import Nemo.Configuration 1.0
++import Nemo.Ngf 1.0
++import Nemo.FileManager 1.0
+ 
+ Page {
+     property var excluded: new Array
+     property bool excludedLoaded
++    readonly property bool french: Qt.locale().name.indexOf("fr") === 0
++
++    // bigbob.fun-calendar-birthday-reminder: alarm options of a calendar, or of one event when eventKey is set.
++    // Kept in dconf, out of the events, so that a sync can't drop them. Read by jolla-alarm-ui.
++    Component {
++        id: alarmOptionsComponent
++
++        Column {
++            id: options
++
++            property string calendarUid
++            property string eventKey
++            readonly property bool isBirthday: calendarUid === "b1376da7-5555-1111-2222-227549c4e570"
++            readonly property bool forEvent: eventKey !== ""
++            readonly property bool fr: Qt.locale().name.indexOf("fr") === 0
++            readonly property var all: parse(optionsConf.value)
++            readonly property var mainOptions: calendarOptions(all, birthdaySnooze.value, birthdayLast.value)
++            readonly property var ownOptions: forEvent ? (all["event/" + calendarUid + "/" + eventKey] || {}) : mainOptions
++            readonly property bool overridden: forEvent && Object.keys(ownOptions).length > 0
++
++            function parse(text) {
++                try {
++                    return JSON.parse(text) || {}
++                } catch (e) {
++                    return {}
++                }
++            }
++
++            function calendarOptions(all, snooze, last) {
++                var result = {}
++                var stored = all["agenda/" + calendarUid] || {}
++                for (var name in stored) {
++                    result[name] = stored[name]
++                }
++                if (isBirthday) { // these two are also used by contactsd
++                    result.snooze = snooze
++                    result.last = last
++                }
++                return result
++            }
++
++            function value(name, fallback) {
++                return ownOptions[name] !== undefined ? ownOptions[name]
++                                                      : mainOptions[name] !== undefined ? mainOptions[name] : fallback
++            }
++
++            function store(values) {
++                if (isBirthday && !forEvent) {
++                    if (values.snooze !== undefined) birthdaySnooze.value = values.snooze
++                    if (values.last !== undefined) birthdayLast.value = values.last
++                }
++                var key = forEvent ? "event/" + calendarUid + "/" + eventKey : "agenda/" + calendarUid
++                var data = parse(optionsConf.value)
++                var entry = values === null ? {} : (data[key] || {})
++                for (var name in values) {
++                    if (values[name] === undefined) {
++                        delete entry[name]
++                    } else if (!isBirthday || forEvent || (name !== "snooze" && name !== "last")) {
++                        entry[name] = values[name]
++                    }
++                }
++                if (Object.keys(entry).length > 0) {
++                    data[key] = entry
++                } else {
++                    delete data[key]
++                }
++                optionsConf.value = JSON.stringify(data)
++            }
++
++            function inherited(name) {
++                return forEvent && ownOptions[name] === undefined
++                        ? (fr ? " (comme l'agenda)" : " (as the calendar)") : ""
++            }
++
++            function timeText(minutes) {
++                return Format.formatDate(new Date(2000, 0, 1, Math.floor(minutes / 60), minutes % 60), Formatter.TimeValue)
++            }
++
++            width: parent ? parent.width : 0
++
++            ConfigurationValue {
++                id: optionsConf
++                key: "/org/nemomobile/calendar/alarm_options"
++                defaultValue: "{}"
++            }
++
++            ConfigurationValue {
++                id: birthdaySnooze
++                key: "/org/nemomobile/contacts/birthday_reminder_snooze"
++                defaultValue: 0
++            }
++
++            ConfigurationValue {
++                id: birthdayLast
++                key: "/org/nemomobile/contacts/birthday_reminder_last"
++                defaultValue: 1320
++            }
++
++            ConfigurationValue {
++                id: birthdayTime
++                key: "/org/nemomobile/contacts/birthday_reminder_time"
++                defaultValue: 600
++            }
++
++            ConfigurationValue {
++                id: birthdayEnabled
++                key: "/org/nemomobile/contacts/birthday_reminder_enabled"
++                defaultValue: false
++            }
++
++            function rings() {
++                var step = value("snooze", 0) > 0 ? value("snooze", 0) : 5
++                var last = value("last", 1320)
++                var times = []
++                for (var t = birthdayTime.value; times.length === 0 || t <= last; t += step) {
++                    if (times.length === 8) {
++                        times.push("…")
++                        break
++                    }
++                    times.push(timeText(t))
++                }
++                return times.join(", ")
++            }
++
++            // Own sound dialog: the one of the settings needs the media index, closed to the sandboxed Calendar.
++            Component {
++                id: soundDialogComponent
++
++                Dialog {
++                    id: soundDialog
++
++                    property var sound // undefined: usual sound (or the calendar's one), "": none, else a file
++                    readonly property string soundTitle: sound ? titleOf(sound) : ""
++
++                    function titleOf(path) {
++                        return path.split("/").pop().replace(/\.[^.]*$/, "").replace(/_/g, " ")
++                    }
++
++                    // What is heard: the chosen file, else the one of the calendar, undefined for the usual sound
++                    readonly property var effectiveSound: sound !== undefined ? sound
++                                                          : options.forEvent ? options.mainOptions.sound : undefined
++                    readonly property bool playing: preview.status === NonGraphicalFeedback.Playing
++                                                    || usualPreview.status === NonGraphicalFeedback.Playing
++
++                    function stopPreview() {
++                        preview.stop()
++                        usualPreview.stop()
++                    }
++
++                    function choose(path) {
++                        var same = sound === path && playing
++                        stopPreview()
++                        sound = path
++                        if (!same) {
++                            if (effectiveSound) {
++                                preview.play()
++                            } else if (effectiveSound === undefined) {
++                                usualPreview.play()
++                            }
++                        }
++                    }
++
++                    onStatusChanged: if (status === PageStatus.Deactivating && result !== DialogResult.None) stopPreview()
++                    Component.onDestruction: stopPreview()
++
++                    NonGraphicalFeedback {
++                        id: usualPreview // the sound set in Settings > Sounds
++
++                        event: "calendar"
++                    }
++
++                    NonGraphicalFeedback {
++                        id: preview
++
++                        event: "calendar"
++                        properties: [
++                            NgfProperty {
++                                name: "sound.filename"
++                                value: soundDialog.effectiveSound || ""
++                            }
++                        ]
++                    }
++
++                    Component {
++                        id: folderComponent
++
++                        Page {
++                            id: folderPage
++
++                            property alias path: fileModel.path
++
++                            FileModel {
++                                id: fileModel
++
++                                active: folderPage.status === PageStatus.Active
++                                includeDirectories: true
++                                sortBy: FileModel.SortByName
++                                directorySort: FileModel.SortDirectoriesBeforeFiles
++                                nameFilters: ["*.mp3", "*.ogg", "*.oga", "*.opus", "*.wav", "*.flac", "*.m4a", "*.aac"]
++                            }
++
++                            SilicaListView {
++                                anchors.fill: parent
++                                model: fileModel
++
++                                header: PageHeader {
++                                    title: folderPage.path.split("/").pop()
++                                    description: options.fr ? "Touchez un fichier pour l'écouter" : "Tap a file to listen to it"
++                                }
++
++                                delegate: BackgroundItem {
++                                    Icon {
++                                        id: fileIcon
++
++                                        x: Theme.horizontalPageMargin
++                                        anchors.verticalCenter: parent.verticalCenter
++                                        source: model.isDir ? "image://theme/icon-m-file-folder" : "image://theme/icon-m-file-audio"
++                                    }
++
++                                    Label {
++                                        anchors {
++                                            left: fileIcon.right
++                                            leftMargin: Theme.paddingMedium
++                                            right: parent.right
++                                            rightMargin: Theme.horizontalPageMargin
++                                            verticalCenter: parent.verticalCenter
++                                        }
++                                        truncationMode: TruncationMode.Fade
++                                        text: model.fileName
++                                    }
++
++                                    onClicked: {
++                                        if (model.isDir) {
++                                            pageStack.animatorPush(folderComponent, { path: model.absolutePath })
++                                        } else {
++                                            soundDialog.choose(model.absolutePath)
++                                            pageStack.pop(soundDialog)
++                                        }
++                                    }
++                                }
++
++                                ViewPlaceholder {
++                                    enabled: fileModel.populated && fileModel.count === 0
++                                    text: options.fr ? "Aucun fichier son" : "No sound file"
++                                }
++
++                                VerticalScrollDecorator {}
++                            }
++                        }
++                    }
++
++                    Column {
++                        id: fixedChoices // always visible, above the scrolling list
++
++                        width: parent.width
++                        z: 1
++
++                        DialogHeader {
++                            dialog: soundDialog
++                            acceptText: options.fr ? "Enregistrer" : "Save"
++                        }
++
++                        BackgroundItem {
++                            id: defaultChoice
++
++                            readonly property bool current: soundDialog.sound === undefined
++
++                            highlighted: down || current
++                            height: Theme.itemSizeMedium
++                            onClicked: soundDialog.choose(undefined)
++
++                            Icon {
++                                id: defaultIcon
++
++                                x: Theme.horizontalPageMargin
++                                anchors.verticalCenter: parent.verticalCenter
++                                source: "image://theme/icon-m-acknowledge"
++                                opacity: defaultChoice.current ? 1.0 : 0.0
++                            }
++
++                            Label {
++                                anchors {
++                                    left: defaultIcon.right
++                                    leftMargin: Theme.paddingMedium
++                                    right: parent.right
++                                    rightMargin: Theme.horizontalPageMargin
++                                    verticalCenter: parent.verticalCenter
++                                }
++                                truncationMode: TruncationMode.Fade
++                                color: defaultChoice.highlighted ? Theme.highlightColor : Theme.primaryColor
++                                text: options.forEvent ? (options.fr ? "Comme l'agenda" : "As the calendar")
++                                                       : (options.fr ? "Son habituel de l'Agenda" : "Usual Calendar sound")
++                            }
++                        }
++
++                        Separator {
++                            width: parent.width
++                            color: Theme.primaryColor
++                            horizontalAlignment: Qt.AlignHCenter
++                        }
++                    }
++
++                    SilicaListView {
++                        anchors {
++                            top: fixedChoices.bottom
++                            left: parent.left
++                            right: parent.right
++                            bottom: parent.bottom
++                        }
++                        clip: true
++                        model: FileModel { // ToneModel is empty in the sandbox
++                            path: "/usr/share/sounds/jolla-ringtones/stereo"
++                            active: true
++                            sortBy: FileModel.SortByName
++                            nameFilters: ["*.ogg", "*.wav", "*.mp3"]
++                        }
++
++                        header: Column {
++                            width: parent.width
++
++                            ValueButton {
++                                visible: soundDialog.sound !== undefined
++                                label: options.fr ? "Son choisi" : "Selected sound"
++                                value: soundDialog.sound === undefined
++                                       ? (options.forEvent ? (options.fr ? "Comme l'agenda" : "As the calendar")
++                                                           : (options.fr ? "Son habituel de l'Agenda" : "Usual Calendar sound"))
++                                       : soundDialog.sound === "" ? (options.fr ? "Aucun son" : "No sound") : soundDialog.soundTitle
++                                description: !soundDialog.sound ? ""
++                                             : soundDialog.playing ? (options.fr ? "Touchez pour arrêter" : "Tap to stop")
++                                                                                               : (options.fr ? "Touchez pour écouter" : "Tap to listen")
++                                onClicked: if (soundDialog.sound) soundDialog.choose(soundDialog.sound)
++                            }
++
++                            ValueButton {
++                                label: options.fr ? "Choisir un fichier dans Musique" : "Choose a file from Music"
++                                onClicked: {
++                                    soundDialog.stopPreview()
++                                    pageStack.animatorPush(folderComponent, { path: StandardPaths.music })
++                                }
++                            }
++
++                            ValueButton {
++                                label: options.fr ? "Aucun son" : "No sound"
++                                onClicked: soundDialog.choose("")
++                            }
++
++                            SectionHeader {
++                                text: options.fr ? "Sonneries Jolla" : "Jolla tones"
++                            }
++                        }
++
++                        delegate: BackgroundItem {
++                            highlighted: down || soundDialog.sound === model.absolutePath
++
++                            Label {
++                                x: Theme.horizontalPageMargin
++                                width: parent.width - 2 * x
++                                anchors.verticalCenter: parent.verticalCenter
++                                truncationMode: TruncationMode.Fade
++                                color: highlighted ? Theme.highlightColor : Theme.primaryColor
++                                text: soundDialog.titleOf(model.fileName)
++                            }
++
++                            onClicked: soundDialog.choose(model.absolutePath)
++                        }
++
++                        VerticalScrollDecorator {}
++                    }
++                }
++            }
++
++            ValueButton {
++                label: fr ? "Son" : "Sound"
++                value: {
++                    var sound = options.value("sound", undefined)
++                    var text = sound === undefined ? (fr ? "Son habituel de l'Agenda" : "Usual Calendar sound")
++                                                   : sound === "" ? (fr ? "Aucun son" : "No sound")
++                                                                  : options.value("soundTitle", "") || sound.split("/").pop()
++                    return text + options.inherited("sound")
++                }
++                onClicked: {
++                    var dialog = pageStack.push(soundDialogComponent, { sound: options.ownOptions.sound })
++                    dialog.accepted.connect(function() {
++                        options.store({ sound: dialog.sound, soundTitle: dialog.sound ? dialog.soundTitle : undefined })
++                    })
++                }
++            }
++
++            Item { // the time is the same for all birthdays: shown, not editable here
++                visible: options.isBirthday && options.forEvent
++                width: parent.width
++                height: Theme.itemSizeSmall
++
++                Row {
++                    x: Theme.horizontalPageMargin
++                    anchors.verticalCenter: parent.verticalCenter
++                    spacing: Theme.paddingMedium
++
++                    Label {
++                        text: fr ? "Première sonnerie" : "First ring"
++                    }
++
++                    Label {
++                        color: Theme.highlightColor
++                        text: birthdayEnabled.value ? options.timeText(birthdayTime.value) + (fr ? " (comme l'agenda)" : " (as the calendar)")
++                                                    : (fr ? "Alerte désactivée" : "Reminder disabled")
++                    }
++                }
++            }
++
++            ValueButton {
++                readonly property int minutes: options.value("snooze", 0) > 0 ? options.value("snooze", 0) : 5
++
++                label: fr ? "Répéter toutes les" : "Snooze every"
++                value: ("0" + Math.floor(minutes / 60)).slice(-2) + ":" + ("0" + minutes % 60).slice(-2)
++                       + options.inherited("snooze")
++                onClicked: {
++                    var dialog = pageStack.push("Sailfish.Silica.TimePickerDialog", {
++                        hourMode: DateTime.TwentyFourHours,
++                        hour: Math.floor(minutes / 60),
++                        minute: minutes % 60
++                    })
++                    dialog.accepted.connect(function() {
++                        options.store({ snooze: dialog.hour * 60 + dialog.minute })
++                    })
++                }
++            }
++
++            ValueButton {
++                readonly property int minutes: options.value("last", -1)
++
++                label: fr ? "Dernière sonnerie" : "Last ring"
++                value: (minutes < 0 ? (fr ? "Sans limite" : "No limit") : options.timeText(minutes))
++                       + options.inherited("last")
++                description: options.isBirthday && birthdayEnabled.value ? (fr ? "Sonneries : " : "Rings: ") + options.rings() : ""
++                onClicked: {
++                    var dialog = pageStack.push("Sailfish.Silica.TimePickerDialog", {
++                        hour: minutes < 0 ? 22 : Math.floor(minutes / 60),
++                        minute: minutes < 0 ? 0 : minutes % 60
++                    })
++                    dialog.accepted.connect(function() {
++                        options.store({ last: dialog.hour * 60 + dialog.minute })
++                    })
++                }
++            }
++
++            Button {
++                visible: options.overridden
++                anchors.horizontalCenter: parent.horizontalCenter
++                text: fr ? "Reprendre les réglages de l'agenda" : "Use the calendar options"
++                onClicked: options.store(null)
++            }
++        }
++    }
++
++    Component {
++        id: alarmOptionsPage
++
++        Page {
++            id: optionsPage
++
++            property string calendarUid
++            property string calendarName
++
++            SilicaFlickable {
++                anchors.fill: parent
++                contentHeight: optionsColumn.height + Theme.paddingLarge
++
++                Column {
++                    id: optionsColumn
++
++                    width: parent.width
++
++                    PageHeader {
++                        title: optionsPage.calendarName
++                        description: french ? "Alertes" : "Reminders"
++                    }
++
++                    Loader {
++                        width: parent.width
++                        active: optionsPage.calendarUid === "b1376da7-5555-1111-2222-227549c4e570"
++                        sourceComponent: birthdayOptions
++                    }
++
++                    Loader {
++                        width: parent.width
++                        sourceComponent: alarmOptionsComponent
++                        onLoaded: item.calendarUid = optionsPage.calendarUid
++                    }
++
++                    Label {
++                        x: Theme.horizontalPageMargin
++                        width: parent.width - 2 * x
++                        wrapMode: Text.Wrap
++                        font.pixelSize: Theme.fontSizeExtraSmall
++                        color: Theme.secondaryHighlightColor
++                        text: french ? "Réglages de tous les évènements de cet agenda. Chaque évènement peut avoir les siens, depuis sa page de détails."
++                                     : "Options of all the events of this calendar. Each event can have its own ones, from its details page."
++                    }
++                }
++                VerticalScrollDecorator {}
++            }
++        }
++    }
++
++    Component {
++        id: birthdayOptions
++
++        Column {
++            ConfigurationValue {
++                id: reminderEnabled // read by contactsd, which sets the alarms
++                key: "/org/nemomobile/contacts/birthday_reminder_enabled"
++                defaultValue: false
++            }
++
++            ConfigurationValue {
++                id: reminderTime // minutes after midnight
++                key: "/org/nemomobile/contacts/birthday_reminder_time"
++                defaultValue: 600
++            }
++
++            TextSwitch {
++                text: french ? "Alerte" : "Reminder"
++                description: french ? "Sonne le jour de l'anniversaire de vos contacts"
++                                    : "Rings on the day of your contacts' birthdays"
++                automaticCheck: false
++                checked: reminderEnabled.value
++                onClicked: reminderEnabled.value = !checked
++            }
++
++            ValueButton {
++                enabled: reminderEnabled.value
++                opacity: enabled ? 1.0 : Theme.opacityLow
++                label: french ? "Heure" : "Time"
++                value: Format.formatDate(new Date(2000, 0, 1, Math.floor(reminderTime.value / 60),
++                                                  reminderTime.value % 60), Formatter.TimeValue)
++                onClicked: {
++                    var dialog = pageStack.push("Sailfish.Silica.TimePickerDialog", {
++                        hour: Math.floor(reminderTime.value / 60),
++                        minute: reminderTime.value % 60
++                    })
++                    dialog.accepted.connect(function() {
++                        reminderTime.value = dialog.hour * 60 + dialog.minute
++                    })
++                }
++            }
++        }
++    }
+ 
+     onStatusChanged: {
+         if (status == PageStatus.Deactivating) {
+@@ -148,6 +699,24 @@
+                     }
+                 }
+             }
++
++            SectionHeader {
++                text: french ? "Alertes par agenda" : "Reminders by calendar"
++            }
++
++            Repeater {
++                model: NotebookSortModel {
++                    model: NotebookModel { }
++                }
++
++                delegate: ValueButton {
++                    readonly property string calendarName: localCalendar ? CalendarTexts.getLocalCalendarName() : model.name
++
++                    label: calendarName
++                    description: model.description
++                    onClicked: pageStack.animatorPush(alarmOptionsPage, { calendarUid: model.uid, calendarName: calendarName })
++                }
++            }
+         }
+         VerticalScrollDecorator {}
+     }
+--- a/usr/share/jolla-calendar/pages/EventViewPage.qml
++++ b/usr/share/jolla-calendar/pages/EventViewPage.qml
+@@ -11,6 +11,10 @@
+ import org.nemomobile.calendar 1.0
+ import Calendar.syncHelper 1.0
+ import "Util.js" as Util
++import Nemo.Configuration 1.0
++import Nemo.Ngf 1.0
++import Nemo.FileManager 1.0
++import org.nemomobile.contacts 1.0 as Contacts
+ 
+ Page {
+     id: root
+@@ -57,9 +61,467 @@
+ 
+     EventQuery { id: query }
+ 
++    readonly property bool french: Qt.locale().name.indexOf("fr") === 0
++    readonly property bool isBirthday: !!query.event && query.event.calendarUid === "b1376da7-5555-1111-2222-227549c4e570"
++    readonly property bool hasAlarm: !!query.event && (isBirthday || query.event.reminder >= 0
++                                                       || !isNaN(query.event.reminderDateTime.getTime()))
++
++    // bigbob.fun-calendar-birthday-reminder: alarm options of a calendar, or of one event when eventKey is set.
++    // Kept in dconf, out of the events, so that a sync can't drop them. Read by jolla-alarm-ui.
++    Component {
++        id: alarmOptionsComponent
++
++        Column {
++            id: options
++
++            property string calendarUid
++            property string eventKey
++            readonly property bool isBirthday: calendarUid === "b1376da7-5555-1111-2222-227549c4e570"
++            readonly property bool forEvent: eventKey !== ""
++            readonly property bool fr: Qt.locale().name.indexOf("fr") === 0
++            readonly property var all: parse(optionsConf.value)
++            readonly property var mainOptions: calendarOptions(all, birthdaySnooze.value, birthdayLast.value)
++            readonly property var ownOptions: forEvent ? (all["event/" + calendarUid + "/" + eventKey] || {}) : mainOptions
++            readonly property bool overridden: forEvent && Object.keys(ownOptions).length > 0
++
++            function parse(text) {
++                try {
++                    return JSON.parse(text) || {}
++                } catch (e) {
++                    return {}
++                }
++            }
++
++            function calendarOptions(all, snooze, last) {
++                var result = {}
++                var stored = all["agenda/" + calendarUid] || {}
++                for (var name in stored) {
++                    result[name] = stored[name]
++                }
++                if (isBirthday) { // these two are also used by contactsd
++                    result.snooze = snooze
++                    result.last = last
++                }
++                return result
++            }
++
++            function value(name, fallback) {
++                return ownOptions[name] !== undefined ? ownOptions[name]
++                                                      : mainOptions[name] !== undefined ? mainOptions[name] : fallback
++            }
++
++            function store(values) {
++                if (isBirthday && !forEvent) {
++                    if (values.snooze !== undefined) birthdaySnooze.value = values.snooze
++                    if (values.last !== undefined) birthdayLast.value = values.last
++                }
++                var key = forEvent ? "event/" + calendarUid + "/" + eventKey : "agenda/" + calendarUid
++                var data = parse(optionsConf.value)
++                var entry = values === null ? {} : (data[key] || {})
++                for (var name in values) {
++                    if (values[name] === undefined) {
++                        delete entry[name]
++                    } else if (!isBirthday || forEvent || (name !== "snooze" && name !== "last")) {
++                        entry[name] = values[name]
++                    }
++                }
++                if (Object.keys(entry).length > 0) {
++                    data[key] = entry
++                } else {
++                    delete data[key]
++                }
++                optionsConf.value = JSON.stringify(data)
++            }
++
++            function inherited(name) {
++                return forEvent && ownOptions[name] === undefined
++                        ? (fr ? " (comme l'agenda)" : " (as the calendar)") : ""
++            }
++
++            function timeText(minutes) {
++                return Format.formatDate(new Date(2000, 0, 1, Math.floor(minutes / 60), minutes % 60), Formatter.TimeValue)
++            }
++
++            width: parent ? parent.width : 0
++
++            ConfigurationValue {
++                id: optionsConf
++                key: "/org/nemomobile/calendar/alarm_options"
++                defaultValue: "{}"
++            }
++
++            ConfigurationValue {
++                id: birthdaySnooze
++                key: "/org/nemomobile/contacts/birthday_reminder_snooze"
++                defaultValue: 0
++            }
++
++            ConfigurationValue {
++                id: birthdayLast
++                key: "/org/nemomobile/contacts/birthday_reminder_last"
++                defaultValue: 1320
++            }
++
++            ConfigurationValue {
++                id: birthdayTime
++                key: "/org/nemomobile/contacts/birthday_reminder_time"
++                defaultValue: 600
++            }
++
++            ConfigurationValue {
++                id: birthdayEnabled
++                key: "/org/nemomobile/contacts/birthday_reminder_enabled"
++                defaultValue: false
++            }
++
++            function rings() {
++                var step = value("snooze", 0) > 0 ? value("snooze", 0) : 5
++                var last = value("last", 1320)
++                var times = []
++                for (var t = birthdayTime.value; times.length === 0 || t <= last; t += step) {
++                    if (times.length === 8) {
++                        times.push("…")
++                        break
++                    }
++                    times.push(timeText(t))
++                }
++                return times.join(", ")
++            }
++
++            // Own sound dialog: the one of the settings needs the media index, closed to the sandboxed Calendar.
++            Component {
++                id: soundDialogComponent
++
++                Dialog {
++                    id: soundDialog
++
++                    property var sound // undefined: usual sound (or the calendar's one), "": none, else a file
++                    readonly property string soundTitle: sound ? titleOf(sound) : ""
++
++                    function titleOf(path) {
++                        return path.split("/").pop().replace(/\.[^.]*$/, "").replace(/_/g, " ")
++                    }
++
++                    // What is heard: the chosen file, else the one of the calendar, undefined for the usual sound
++                    readonly property var effectiveSound: sound !== undefined ? sound
++                                                          : options.forEvent ? options.mainOptions.sound : undefined
++                    readonly property bool playing: preview.status === NonGraphicalFeedback.Playing
++                                                    || usualPreview.status === NonGraphicalFeedback.Playing
++
++                    function stopPreview() {
++                        preview.stop()
++                        usualPreview.stop()
++                    }
++
++                    function choose(path) {
++                        var same = sound === path && playing
++                        stopPreview()
++                        sound = path
++                        if (!same) {
++                            if (effectiveSound) {
++                                preview.play()
++                            } else if (effectiveSound === undefined) {
++                                usualPreview.play()
++                            }
++                        }
++                    }
++
++                    onStatusChanged: if (status === PageStatus.Deactivating && result !== DialogResult.None) stopPreview()
++                    Component.onDestruction: stopPreview()
++
++                    NonGraphicalFeedback {
++                        id: usualPreview // the sound set in Settings > Sounds
++
++                        event: "calendar"
++                    }
++
++                    NonGraphicalFeedback {
++                        id: preview
++
++                        event: "calendar"
++                        properties: [
++                            NgfProperty {
++                                name: "sound.filename"
++                                value: soundDialog.effectiveSound || ""
++                            }
++                        ]
++                    }
++
++                    Component {
++                        id: folderComponent
++
++                        Page {
++                            id: folderPage
++
++                            property alias path: fileModel.path
++
++                            FileModel {
++                                id: fileModel
++
++                                active: folderPage.status === PageStatus.Active
++                                includeDirectories: true
++                                sortBy: FileModel.SortByName
++                                directorySort: FileModel.SortDirectoriesBeforeFiles
++                                nameFilters: ["*.mp3", "*.ogg", "*.oga", "*.opus", "*.wav", "*.flac", "*.m4a", "*.aac"]
++                            }
++
++                            SilicaListView {
++                                anchors.fill: parent
++                                model: fileModel
++
++                                header: PageHeader {
++                                    title: folderPage.path.split("/").pop()
++                                    description: options.fr ? "Touchez un fichier pour l'écouter" : "Tap a file to listen to it"
++                                }
++
++                                delegate: BackgroundItem {
++                                    Icon {
++                                        id: fileIcon
++
++                                        x: Theme.horizontalPageMargin
++                                        anchors.verticalCenter: parent.verticalCenter
++                                        source: model.isDir ? "image://theme/icon-m-file-folder" : "image://theme/icon-m-file-audio"
++                                    }
++
++                                    Label {
++                                        anchors {
++                                            left: fileIcon.right
++                                            leftMargin: Theme.paddingMedium
++                                            right: parent.right
++                                            rightMargin: Theme.horizontalPageMargin
++                                            verticalCenter: parent.verticalCenter
++                                        }
++                                        truncationMode: TruncationMode.Fade
++                                        text: model.fileName
++                                    }
++
++                                    onClicked: {
++                                        if (model.isDir) {
++                                            pageStack.animatorPush(folderComponent, { path: model.absolutePath })
++                                        } else {
++                                            soundDialog.choose(model.absolutePath)
++                                            pageStack.pop(soundDialog)
++                                        }
++                                    }
++                                }
++
++                                ViewPlaceholder {
++                                    enabled: fileModel.populated && fileModel.count === 0
++                                    text: options.fr ? "Aucun fichier son" : "No sound file"
++                                }
++
++                                VerticalScrollDecorator {}
++                            }
++                        }
++                    }
++
++                    Column {
++                        id: fixedChoices // always visible, above the scrolling list
++
++                        width: parent.width
++                        z: 1
++
++                        DialogHeader {
++                            dialog: soundDialog
++                            acceptText: options.fr ? "Enregistrer" : "Save"
++                        }
++
++                        BackgroundItem {
++                            id: defaultChoice
++
++                            readonly property bool current: soundDialog.sound === undefined
++
++                            highlighted: down || current
++                            height: Theme.itemSizeMedium
++                            onClicked: soundDialog.choose(undefined)
++
++                            Icon {
++                                id: defaultIcon
++
++                                x: Theme.horizontalPageMargin
++                                anchors.verticalCenter: parent.verticalCenter
++                                source: "image://theme/icon-m-acknowledge"
++                                opacity: defaultChoice.current ? 1.0 : 0.0
++                            }
++
++                            Label {
++                                anchors {
++                                    left: defaultIcon.right
++                                    leftMargin: Theme.paddingMedium
++                                    right: parent.right
++                                    rightMargin: Theme.horizontalPageMargin
++                                    verticalCenter: parent.verticalCenter
++                                }
++                                truncationMode: TruncationMode.Fade
++                                color: defaultChoice.highlighted ? Theme.highlightColor : Theme.primaryColor
++                                text: options.forEvent ? (options.fr ? "Comme l'agenda" : "As the calendar")
++                                                       : (options.fr ? "Son habituel de l'Agenda" : "Usual Calendar sound")
++                            }
++                        }
++
++                        Separator {
++                            width: parent.width
++                            color: Theme.primaryColor
++                            horizontalAlignment: Qt.AlignHCenter
++                        }
++                    }
++
++                    SilicaListView {
++                        anchors {
++                            top: fixedChoices.bottom
++                            left: parent.left
++                            right: parent.right
++                            bottom: parent.bottom
++                        }
++                        clip: true
++                        model: FileModel { // ToneModel is empty in the sandbox
++                            path: "/usr/share/sounds/jolla-ringtones/stereo"
++                            active: true
++                            sortBy: FileModel.SortByName
++                            nameFilters: ["*.ogg", "*.wav", "*.mp3"]
++                        }
++
++                        header: Column {
++                            width: parent.width
++
++                            ValueButton {
++                                visible: soundDialog.sound !== undefined
++                                label: options.fr ? "Son choisi" : "Selected sound"
++                                value: soundDialog.sound === undefined
++                                       ? (options.forEvent ? (options.fr ? "Comme l'agenda" : "As the calendar")
++                                                           : (options.fr ? "Son habituel de l'Agenda" : "Usual Calendar sound"))
++                                       : soundDialog.sound === "" ? (options.fr ? "Aucun son" : "No sound") : soundDialog.soundTitle
++                                description: !soundDialog.sound ? ""
++                                             : soundDialog.playing ? (options.fr ? "Touchez pour arrêter" : "Tap to stop")
++                                                                                               : (options.fr ? "Touchez pour écouter" : "Tap to listen")
++                                onClicked: if (soundDialog.sound) soundDialog.choose(soundDialog.sound)
++                            }
++
++                            ValueButton {
++                                label: options.fr ? "Choisir un fichier dans Musique" : "Choose a file from Music"
++                                onClicked: {
++                                    soundDialog.stopPreview()
++                                    pageStack.animatorPush(folderComponent, { path: StandardPaths.music })
++                                }
++                            }
++
++                            ValueButton {
++                                label: options.fr ? "Aucun son" : "No sound"
++                                onClicked: soundDialog.choose("")
++                            }
++
++                            SectionHeader {
++                                text: options.fr ? "Sonneries Jolla" : "Jolla tones"
++                            }
++                        }
++
++                        delegate: BackgroundItem {
++                            highlighted: down || soundDialog.sound === model.absolutePath
++
++                            Label {
++                                x: Theme.horizontalPageMargin
++                                width: parent.width - 2 * x
++                                anchors.verticalCenter: parent.verticalCenter
++                                truncationMode: TruncationMode.Fade
++                                color: highlighted ? Theme.highlightColor : Theme.primaryColor
++                                text: soundDialog.titleOf(model.fileName)
++                            }
++
++                            onClicked: soundDialog.choose(model.absolutePath)
++                        }
++
++                        VerticalScrollDecorator {}
++                    }
++                }
++            }
++
++            ValueButton {
++                label: fr ? "Son" : "Sound"
++                value: {
++                    var sound = options.value("sound", undefined)
++                    var text = sound === undefined ? (fr ? "Son habituel de l'Agenda" : "Usual Calendar sound")
++                                                   : sound === "" ? (fr ? "Aucun son" : "No sound")
++                                                                  : options.value("soundTitle", "") || sound.split("/").pop()
++                    return text + options.inherited("sound")
++                }
++                onClicked: {
++                    var dialog = pageStack.push(soundDialogComponent, { sound: options.ownOptions.sound })
++                    dialog.accepted.connect(function() {
++                        options.store({ sound: dialog.sound, soundTitle: dialog.sound ? dialog.soundTitle : undefined })
++                    })
++                }
++            }
++
++            Item { // the time is the same for all birthdays: shown, not editable here
++                visible: options.isBirthday && options.forEvent
++                width: parent.width
++                height: Theme.itemSizeSmall
++
++                Row {
++                    x: Theme.horizontalPageMargin
++                    anchors.verticalCenter: parent.verticalCenter
++                    spacing: Theme.paddingMedium
++
++                    Label {
++                        text: fr ? "Première sonnerie" : "First ring"
++                    }
++
++                    Label {
++                        color: Theme.highlightColor
++                        text: birthdayEnabled.value ? options.timeText(birthdayTime.value) + (fr ? " (comme l'agenda)" : " (as the calendar)")
++                                                    : (fr ? "Alerte désactivée" : "Reminder disabled")
++                    }
++                }
++            }
++
++            ValueButton {
++                readonly property int minutes: options.value("snooze", 0) > 0 ? options.value("snooze", 0) : 5
++
++                label: fr ? "Répéter toutes les" : "Snooze every"
++                value: ("0" + Math.floor(minutes / 60)).slice(-2) + ":" + ("0" + minutes % 60).slice(-2)
++                       + options.inherited("snooze")
++                onClicked: {
++                    var dialog = pageStack.push("Sailfish.Silica.TimePickerDialog", {
++                        hourMode: DateTime.TwentyFourHours,
++                        hour: Math.floor(minutes / 60),
++                        minute: minutes % 60
++                    })
++                    dialog.accepted.connect(function() {
++                        options.store({ snooze: dialog.hour * 60 + dialog.minute })
++                    })
++                }
++            }
++
++            ValueButton {
++                readonly property int minutes: options.value("last", -1)
++
++                label: fr ? "Dernière sonnerie" : "Last ring"
++                value: (minutes < 0 ? (fr ? "Sans limite" : "No limit") : options.timeText(minutes))
++                       + options.inherited("last")
++                description: options.isBirthday && birthdayEnabled.value ? (fr ? "Sonneries : " : "Rings: ") + options.rings() : ""
++                onClicked: {
++                    var dialog = pageStack.push("Sailfish.Silica.TimePickerDialog", {
++                        hour: minutes < 0 ? 22 : Math.floor(minutes / 60),
++                        minute: minutes < 0 ? 0 : minutes % 60
++                    })
++                    dialog.accepted.connect(function() {
++                        options.store({ last: dialog.hour * 60 + dialog.minute })
++                    })
++                }
++            }
++
++            Button {
++                visible: options.overridden
++                anchors.horizontalCenter: parent.horizontalCenter
++                text: fr ? "Reprendre les réglages de l'agenda" : "Use the calendar options"
++                onClicked: options.store(null)
++            }
++        }
++    }
++
+     SilicaFlickable {
+         anchors.fill: parent
+-        contentHeight: col.height + Theme.paddingLarge
++        contentHeight: optionsArea.y + optionsArea.height + Theme.paddingLarge
+ 
+         PullDownMenu {
+             visible: query.event && !query.event.readOnly
+@@ -150,6 +612,103 @@
+                 }
+             }
+         }
++        Column {
++            id: birthdayColumn
++
++            visible: root.isBirthday && !!query.occurrence
++            width: parent.width
++            // In the middle of the page
++            y: Math.max(col.height + Theme.paddingLarge, (root.height - height) / 2)
++
++            Item {
++                readonly property bool shown: !!photoLoader.item && photoLoader.item.status === Image.Ready
++
++                visible: shown
++                width: parent.width
++                height: 2 * Theme.itemSizeMedium + Theme.paddingLarge
++
++                Contacts.PeopleModel {
++                    id: peopleModel
++
++                    filterType: Contacts.PeopleModel.FilterNone
++                }
++
++                Loader {
++                    id: photoLoader
++
++                    // The uid of a birthday made by contactsd ends with the id of the contact
++                    readonly property int contactId: {
++                        var match = birthdayColumn.visible ? /^com\.nokia\.birthday\/(\d+)$/.exec(query.event.instanceId) : null
++                        return match ? parseInt(match[1], 10) : 0
++                    }
++
++                    anchors.horizontalCenter: parent.horizontalCenter
++                    width: 2 * Theme.itemSizeMedium
++                    height: width
++                    active: contactId > 0
++                    sourceComponent: Image {
++                        readonly property var person: peopleModel.personById(photoLoader.contactId)
++
++                        asynchronous: true
++                        fillMode: Image.PreserveAspectCrop
++                        source: person ? person.avatarUrl : ""
++                        Component.onCompleted: if (person) person.ensureComplete()
++                    }
++                }
++            }
++
++            Label {
++                x: Theme.horizontalPageMargin
++                width: parent.width - 2 * x
++                horizontalAlignment: Text.AlignHCenter
++                fontSizeMode: Text.HorizontalFit
++                font.pixelSize: Theme.fontSizeHuge
++                font.family: Theme.fontFamilyHeading
++                color: Theme.highlightColor
++                text: birthdayColumn.visible ? query.event.startTime.toLocaleDateString(Qt.locale(), "d MMMM yyyy") : ""
++            }
++
++            Label {
++                readonly property int age: birthdayColumn.visible
++                                           ? query.occurrence.startTime.getFullYear() - query.event.startTime.getFullYear() : 0
++
++                visible: age > 0
++                x: Theme.horizontalPageMargin
++                width: parent.width - 2 * x
++                horizontalAlignment: Text.AlignHCenter
++                fontSizeMode: Text.HorizontalFit
++                font.pixelSize: Theme.fontSizeHuge * 2.5
++                font.family: Theme.fontFamilyHeading
++                color: Theme.primaryColor
++                text: french ? age + (age > 1 ? " ans" : " an") : String(age)
++            }
++        }
++
++        Column {
++            id: optionsArea
++
++            width: parent.width
++            y: birthdayColumn.visible ? Math.max(birthdayColumn.y + birthdayColumn.height + Theme.paddingLarge,
++                                                 root.height - height - Theme.paddingLarge)
++                                      : col.height + Theme.paddingLarge
++
++            SectionHeader {
++                visible: optionsLoader.active
++                text: french ? "Alerte de cet évènement" : "Reminder of this event"
++            }
++
++            Loader {
++                id: optionsLoader
++
++                width: parent.width
++                active: root.hasAlarm
++                sourceComponent: alarmOptionsComponent
++                onLoaded: {
++                    item.calendarUid = Qt.binding(function() { return query.event ? query.event.calendarUid : "" })
++                    item.eventKey = Qt.binding(function() { return query.event ? query.event.instanceId : "" })
++                }
++            }
++        }
+         VerticalScrollDecorator {}
+ 
+         ViewPlaceholder {
+--- a/usr/share/jolla-alarm-ui/jolla-alarm-ui.qml
++++ b/usr/share/jolla-alarm-ui/jolla-alarm-ui.qml
+@@ -2,6 +2,7 @@
+ import Sailfish.Silica 1.0
+ import Nemo.Alarms 1.0
+ import Nemo.DBus 2.0 as NemoDBus
++import Nemo.Configuration 1.0
+ import com.jolla.alarmui 1.0
+ import "pages"
+ 
+@@ -58,7 +59,10 @@
+                 }
+ 
+                 currentDialog.z = 1
++                shownAt = new Date
++                currentDialog.customSound = displayedAlarm.type === Alarm.Calendar ? alarmOption("sound") : undefined
+                 currentDialog.show(displayedAlarm)
++                snoozeTimer.restart()
+                 alarmHandler.dialogOnScreen = true
+ 
+                 // Bring to foreground
+@@ -67,7 +71,92 @@
+                 }
+             }
+ 
++            // bigbob.fun-calendar-birthday-reminder: options of the event, else of its calendar
++            property date shownAt
++
++            function isBirthday() {
++                return displayedAlarm.notebookUid === "b1376da7-5555-1111-2222-227549c4e570"
++            }
++
++            function alarmOption(name) {
++                var all = {}
++                try {
++                    all = JSON.parse(optionsConf.value) || {}
++                } catch (e) {
++                    console.warn("jolla-alarm-ui: invalid alarm options")
++                }
++                var event = "event/" + displayedAlarm.notebookUid + "/" + displayedAlarm.calendarEventUid
++                var candidates = [all[event + displayedAlarm.calendarEventRecurrenceId], all[event],
++                                  isBirthday() ? { snooze: birthdaySnooze.value, last: birthdayLast.value } : undefined,
++                                  all["agenda/" + displayedAlarm.notebookUid]]
++                for (var i = 0; i < candidates.length; ++i) {
++                    if (candidates[i] && candidates[i][name] !== undefined) {
++                        return candidates[i][name]
++                    }
++                }
++                return undefined
++            }
++
++            // Would the next ring be later than the last one allowed this day?
++            function isLastRing() {
++                if (displayedAlarm.type !== Alarm.Calendar) {
++                    return false
++                }
++                var last = alarmOption("last")
++                if (last === undefined || last < 0) {
++                    return false
++                }
++                var step = alarmOption("snooze") > 0 ? alarmOption("snooze") : 5
++                var elapsed = Math.floor((new Date - shownAt) / 60000)
++                var next = shownAt.getHours() * 60 + shownAt.getMinutes() + (Math.floor(elapsed / step) + 1) * step
++                return next > last
++            }
++
++            ConfigurationValue {
++                id: optionsConf
++                key: "/org/nemomobile/calendar/alarm_options"
++                defaultValue: "{}"
++            }
++
++            ConfigurationValue {
++                id: birthdaySnooze
++                key: "/org/nemomobile/contacts/birthday_reminder_snooze"
++                defaultValue: 0
++            }
++
++            ConfigurationValue {
++                id: birthdayLast
++                key: "/org/nemomobile/contacts/birthday_reminder_last"
++                defaultValue: 1320
++            }
++
++            // Timed keeps the snooze time per application, and reads it when the alarm is snoozed.
++            // The delay lets it handle the answer to the previous alarm first.
++            Timer {
++                id: snoozeTimer
++
++                interval: 500
++                onTriggered: {
++                    if (!page.displayedAlarm || page.displayedAlarm.type !== Alarm.Calendar) {
++                        return
++                    }
++                    var minutes = page.alarmOption("snooze") > 0 ? page.alarmOption("snooze") : 5
++                    var application = page.isBirthday() && birthdaySnooze.value > 0
++                            ? "libextendedkcal_snooze_" + birthdaySnooze.value * 60 : "libextendedkcal"
++                    timed.typedCall("set_app_snooze", [
++                        { "type": "s", "value": application },
++                        { "type": "i", "value": minutes * 60 }
++                    ])
++                }
++            }
++
+             function dialogHidden(status) {
++                if ((status === AlarmDialogStatus.Snoozed || status === AlarmDialogStatus.Closed) && isLastRing()) {
++                    publishMissedNotification(false)
++                    displayedAlarm.dismiss()
++                    status = AlarmDialogStatus.Invalid
++                }
++
+                 switch(status) {
+                 case AlarmDialogStatus.Dismissed:
+                     notificationManager.closeNotification(displayedAlarm.id)
+--- a/usr/share/jolla-alarm-ui/pages/AlarmDialogBase.qml
++++ b/usr/share/jolla-alarm-ui/pages/AlarmDialogBase.qml
+@@ -17,6 +17,8 @@
+     property alias spacing: content.spacing
+     property alias animating: fadeOut.running
+     property int orientation
++    // bigbob.fun-calendar-birthday-reminder: undefined for the usual sound, empty for no sound, else a file
++    property var customSound
+ 
+     signal dialogHidden(int status)
+     signal timeout()
+@@ -34,7 +36,11 @@
+         status = AlarmDialogStatus.Open
+         opacity = 1.0
+         if (alarm.type !== Alarm.Calendar || !doNotDisturb.value) {
+-            feedback.play()
++            if (alarm.type === Alarm.Calendar && customSound !== undefined) {
++                customFeedback.play()
++            } else {
++                feedback.play()
++            }
+         }
+         timeoutTimer.start()
+     }
+@@ -42,12 +48,14 @@
+     function closeDialog(status) {
+         alarmDialogBase.status = status
+         feedback.stop()
++        customFeedback.stop()
+         timeoutTimer.stop()
+         fadeOut.start()
+     }
+ 
+     function hide() {
+         feedback.stop()
++        customFeedback.stop()
+         timeoutTimer.stop()
+         status = AlarmDialogStatus.Invalid
+         if (fadeOut.running || opacity == 0) {
+@@ -59,6 +67,7 @@
+     function hideImmediatedly() {
+         opacity = 0
+         feedback.stop()
++        customFeedback.stop()
+         alarmDialogBase.alarm = dummy
+         timeoutTimer.stop()
+         if (fadeOut.running) {
+@@ -97,6 +106,18 @@
+         event: alarm.type === Alarm.Calendar ? "calendar" : "clock"
+     }
+ 
++    NonGraphicalFeedback {
++        id: customFeedback
++
++        event: "calendar"
++        properties: [
++            NgfProperty {
++                name: customSound ? "sound.filename" : "sound.enabled"
++                value: customSound ? customSound : false
++            }
++        ]
++    }
++
+     ConfigurationValue {
+         id: doNotDisturb
+ 
+--- a/usr/share/jolla-alarm-ui/pages/CalendarAlarmDialog.qml
++++ b/usr/share/jolla-alarm-ui/pages/CalendarAlarmDialog.qml
+@@ -29,32 +29,49 @@
+                 && day1.getDate() === day2.getDate()
+     }
+ 
++    // bigbob.fun-calendar-birthday-reminder: a plain swipe is enough, no need to aim at a menu item.
++    // Down: snooze, up: dismiss, big button in the middle: event details.
++    readonly property bool french: Qt.locale().name.indexOf("fr") === 0
++    readonly property real swipeDistance: Theme.itemSizeMedium
++
++    onDraggingChanged: {
++        if (dragging || status !== AlarmDialogStatus.Open) {
++            return
++        }
++        if (contentY <= -swipeDistance) {
++            closeDialog(AlarmDialogStatus.Snoozed)
++        } else if (contentY >= swipeDistance) {
++            closeDialog(AlarmDialogStatus.Dismissed)
++        }
++    }
++
++    function showEvent() {
++        if (status !== AlarmDialogStatus.Open) {
++            return
++        }
++        mce.call("req_tklock_mode_change", "unlocked")
++        closeDialog(AlarmDialogStatus.Dismissed)
++        var ok = calendar.typedCall("viewEvent",
++                                    [
++                                        { "type":"s", "value": alarm.notebookUid },
++                                        { "type":"s", "value": alarm.calendarEventUid },
++                                        { "type":"s", "value": alarm.calendarEventRecurrenceId },
++                                        { "type":"s", "value": Qt.formatDateTime(alarm.startDate, Qt.ISODate) }
++                                    ],
++                                    dbusRequestComplete,
++                                    dbusRequestComplete);
++        if (ok) {
++            dbusRequestCounter++
++        }
++    }
++
+     PullDownMenu {
++        quickSelect: true
+         bottomMargin: Theme.itemSizeExtraSmall
+         MenuItem {
+             //% "Snooze"
+             text: qsTrId("alarm-ui-me-alarm_dialog_snooze")
+-            onClicked: closeDialog(AlarmDialogStatus.Snoozed)
+-        }
+-        MenuItem {
+-            //% "Show event"
+-            text: qsTrId("alarm-ui-me-alarm_dialog_showEvent")
+-            onClicked: {
+-                mce.call("req_tklock_mode_change", "unlocked")
+-                closeDialog(AlarmDialogStatus.Dismissed)
+-                var ok = calendar.typedCall("viewEvent",
+-                                            [
+-                                                { "type":"s", "value": alarm.notebookUid },
+-                                                { "type":"s", "value": alarm.calendarEventUid },
+-                                                { "type":"s", "value": alarm.calendarEventRecurrenceId },
+-                                                { "type":"s", "value": Qt.formatDateTime(alarm.startDate, Qt.ISODate) }
+-                                            ],
+-                                            dbusRequestComplete,
+-                                            dbusRequestComplete);
+-                if (ok) {
+-                    dbusRequestCounter++
+-                }
+-            }
++            onClicked: if (root.status === AlarmDialogStatus.Open) closeDialog(AlarmDialogStatus.Snoozed)
+         }
+     }
+ 
+@@ -149,7 +166,7 @@
+         horizontalAlignment: Text.AlignHCenter
+         wrapMode: Text.Wrap
+ 
+-        text: alarm.allDay ? //% "All day"
++        text: alarm.allDay || alarm.notebookUid === "b1376da7-5555-1111-2222-227549c4e570" ? //% "All day"
+                              qsTrId("alarm-ui-la-all_day")
+                            : root.endValid
+                              ? //: Pattern for calendar event time %1 is start time, %2 is end time
+@@ -189,6 +206,42 @@
+         }
+     }
+ 
++    Item {
++        width: parent.width
++        height: Theme.paddingLarge * 2
++    }
++
++    BackgroundItem {
++        id: detailsButton
++
++        width: parent.width
++        height: Theme.itemSizeHuge
++        onClicked: root.showEvent()
++
++        Rectangle {
++            anchors.fill: parent
++            radius: Theme.paddingLarge
++            color: Theme.rgba(Theme.highlightBackgroundColor,
++                              detailsButton.highlighted ? Theme.highlightBackgroundOpacity : Theme.opacityFaint)
++            border.color: Theme.rgba(Theme.highlightColor, Theme.opacityHigh)
++            border.width: Theme._lineWidth
++        }
++
++        Label {
++            anchors {
++                fill: parent
++                margins: Theme.paddingLarge
++            }
++            horizontalAlignment: Text.AlignHCenter
++            verticalAlignment: Text.AlignVCenter
++            wrapMode: Text.Wrap
++            fontSizeMode: Text.Fit
++            font.pixelSize: Theme.fontSizeLarge
++            color: detailsButton.highlighted ? Theme.highlightColor : Theme.primaryColor
++            text: french ? "Afficher les détails de l'évènement" : "Show event details"
++        }
++    }
++
+     data: [
+         DBusInterface {
+             id: calendar

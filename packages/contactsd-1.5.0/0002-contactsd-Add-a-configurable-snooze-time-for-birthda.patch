@@ -1,0 +1,239 @@
+From 99929720d83050fffb59548b61412f4d35c37bc8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Thu, 17 Dec 2026 14:27:17 +0100
+Subject: [PATCH 2/3] [contactsd] Add a configurable snooze time for birthday
+ reminders
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/birthday/cdbirthdaycalendar.cpp   | 23 +++++++++++------
+ plugins/birthday/cdbirthdaycalendar.h     | 31 +++++++++++++++--------
+ plugins/birthday/cdbirthdaycontroller.cpp | 21 +++++++++++----
+ plugins/birthday/cdbirthdaycontroller.h   |  3 ++-
+ 4 files changed, 54 insertions(+), 24 deletions(-)
+
+diff --git a/plugins/birthday/cdbirthdaycalendar.cpp b/plugins/birthday/cdbirthdaycalendar.cpp
+index bf8118a..fcb4ef2 100644
+--- a/plugins/birthday/cdbirthdaycalendar.cpp
++++ b/plugins/birthday/cdbirthdaycalendar.cpp
+@@ -47,14 +47,17 @@ static const QLatin1String calNotebookId("b1376da7-5555-1111-2222-227549c4e570")
+ static const QLatin1String calNotebookColor("#e00080"); // Pink
+ static const QString calIdExtension = QLatin1String("com.nokia.birthday/");
+ 
+-static int eventReminder(const KCalendarCore::Event::Ptr &event)
++static BirthdayReminder eventReminder(const KCalendarCore::Event::Ptr &event)
+ {
++    BirthdayReminder reminder;
+     foreach (const KCalendarCore::Alarm::Ptr alarm, event->alarms()) {
+         if (alarm->enabled()) {
+-            return alarm->startOffset().asSeconds();
++            reminder.time = alarm->startOffset().asSeconds();
++            reminder.snooze = alarm->repeatCount() > 0 ? alarm->snoozeTime().asSeconds() : 0;
++            break;
+         }
+     }
+-    return -1;
++    return reminder;
+ }
+ 
+ 
+@@ -62,7 +65,6 @@ CDBirthdayCalendar::CDBirthdayCalendar(SyncMode syncMode, QObject *parent)
+     : QObject(parent)
+     , mCalendar(nullptr)
+     , mStorage(nullptr)
+-    , mReminder(-1)
+ {
+     mCalendar = mKCal::ExtendedCalendar::Ptr(new mKCal::ExtendedCalendar(QTimeZone::systemTimeZone()));
+     mStorage = mKCal::ExtendedCalendar::defaultStorage(mCalendar);
+@@ -278,10 +280,15 @@ void CDBirthdayCalendar::updateBirthday(const QContact &contact)
+     // Reset the alarms on the event, there is one only if the user asked for it.
+     event->clearAlarms();
+ 
+-    if (mReminder >= 0) {
++    if (mReminder.time >= 0) {
+         KCalendarCore::Alarm::Ptr alarm = event->newAlarm();
+         alarm->setDisplayAlarm(event->summary());
+-        alarm->setStartOffset(KCalendarCore::Duration(mReminder));
++        alarm->setStartOffset(KCalendarCore::Duration(mReminder.time));
++        if (mReminder.snooze > 0) {
++            // The snooze time is stored only along with a repeat count
++            alarm->setSnoozeTime(KCalendarCore::Duration(mReminder.snooze));
++            alarm->setRepeatCount(1);
++        }
+         alarm->setEnabled(true);
+     }
+ 
+@@ -304,12 +311,12 @@ void CDBirthdayCalendar::deleteBirthday(const QContactId &contactId)
+     qCDebug(lcContactsd) << "Deleted birthday event in calendar, local ID: " << event->uid();
+ }
+ 
+-void CDBirthdayCalendar::setReminder(int reminder)
++void CDBirthdayCalendar::setReminder(const BirthdayReminder &reminder)
+ {
+     mReminder = reminder;
+ }
+ 
+-int CDBirthdayCalendar::reminder() const
++BirthdayReminder CDBirthdayCalendar::reminder() const
+ {
+     return mReminder;
+ }
+diff --git a/plugins/birthday/cdbirthdaycalendar.h b/plugins/birthday/cdbirthdaycalendar.h
+index efde3b8..d78bcb4 100644
+--- a/plugins/birthday/cdbirthdaycalendar.h
++++ b/plugins/birthday/cdbirthdaycalendar.h
+@@ -33,27 +33,39 @@
+ 
+ QTCONTACTS_USE_NAMESPACE
+ 
++struct BirthdayReminder
++{
++    //! Seconds after the start of the day, -1 for no reminder.
++    int time = -1;
++    //! Seconds between two rings when the user asks to be reminded later, 0 for the system default.
++    int snooze = 0;
++
++    bool operator==(const BirthdayReminder &other) const
++    {
++        return time == other.time && (time < 0 || snooze == other.snooze);
++    }
++    bool operator!=(const BirthdayReminder &other) const { return !(*this == other); }
++};
++
+ class CalendarBirthday
+ {
+ public:
+-    CalendarBirthday(const QDate &date, const QString &summary, int reminder)
++    CalendarBirthday(const QDate &date, const QString &summary, const BirthdayReminder &reminder)
+         : mDate(date), mSummary(summary), mReminder(reminder)
+     {}
+ 
+     CalendarBirthday()
+-        : mReminder(-1)
+     {}
+ 
+ public:
+     const QDate & date() const { return mDate; }
+     const QString & summary() const { return mSummary; }
+-    //! Seconds after the start of the day, -1 when there is no reminder.
+-    int reminder() const { return mReminder; }
++    const BirthdayReminder & reminder() const { return mReminder; }
+ 
+ private:
+     QDate mDate;
+     QString mSummary;
+-    int mReminder;
++    BirthdayReminder mReminder;
+ };
+ 
+ 
+@@ -77,10 +89,9 @@ public:
+     //! Deletes \a contact birthday from calendar.
+     void deleteBirthday(const QContactId &contactId);
+ 
+-    //! Reminder for the birthdays, in seconds after the start of the day. -1 for no reminder.
+-    //! Applies to the birthdays updated from now on.
+-    void setReminder(int reminder);
+-    int reminder() const;
++    //! Reminder for the birthdays. Applies to the birthdays updated from now on.
++    void setReminder(const BirthdayReminder &reminder);
++    BirthdayReminder reminder() const;
+ 
+     //! Actually save the events in the calendar database
+     void save();
+@@ -102,7 +113,7 @@ private Q_SLOTS:
+ private:
+     mKCal::ExtendedCalendar::Ptr mCalendar;
+     mKCal::ExtendedStorage::Ptr mStorage;
+-    int mReminder;
++    BirthdayReminder mReminder;
+ };
+ 
+ #endif // CDBIRTHDAYCALENDAR_H
+diff --git a/plugins/birthday/cdbirthdaycontroller.cpp b/plugins/birthday/cdbirthdaycontroller.cpp
+index 8d083bc..4f350c9 100644
+--- a/plugins/birthday/cdbirthdaycontroller.cpp
++++ b/plugins/birthday/cdbirthdaycontroller.cpp
+@@ -77,18 +77,20 @@ CDBirthdayController::CDBirthdayController(QObject *parent)
+     , mRequest(new QContactFetchRequest)
+     , mReminderEnabledConf(QStringLiteral("/org/nemomobile/contacts/birthday_reminder_enabled"))
+     , mReminderTimeConf(QStringLiteral("/org/nemomobile/contacts/birthday_reminder_time"))
++    , mReminderSnoozeConf(QStringLiteral("/org/nemomobile/contacts/birthday_reminder_snooze"))
+     , mSyncMode(Incremental)
+     , mUpdateAllPending(false)
+ {
+     mCalendar.setReminder(configuredReminder());
+ 
+-    // Wait a bit, enabled state and time may be changed together
++    // Wait a bit, several settings may be changed together
+     mReminderTimer.setInterval(UPDATE_TIMEOUT);
+     mReminderTimer.setSingleShot(true);
+     connect(&mReminderTimer, &QTimer::timeout,
+             this, &CDBirthdayController::onReminderSettingsChanged);
+     connect(&mReminderEnabledConf, SIGNAL(valueChanged()), &mReminderTimer, SLOT(start()));
+     connect(&mReminderTimeConf, SIGNAL(valueChanged()), &mReminderTimer, SLOT(start()));
++    connect(&mReminderSnoozeConf, SIGNAL(valueChanged()), &mReminderTimer, SLOT(start()));
+ 
+     connect(&mManager, &QContactManager::contactsAdded,
+             this, &CDBirthdayController::contactsChanged);
+@@ -111,10 +113,12 @@ CDBirthdayController::~CDBirthdayController()
+ {
+ }
+ 
+-int CDBirthdayController::configuredReminder() const
++BirthdayReminder CDBirthdayController::configuredReminder() const
+ {
++    BirthdayReminder reminder;
++
+     if (!mReminderEnabledConf.value(false).toBool()) {
+-        return -1;
++        return reminder;
+     }
+ 
+     bool ok = false;
+@@ -122,12 +126,19 @@ int CDBirthdayController::configuredReminder() const
+     if (!ok || minutes < 0 || minutes >= MINUTES_PER_DAY) {
+         minutes = DEFAULT_REMINDER_TIME;
+     }
+-    return minutes * 60;
++    reminder.time = minutes * 60;
++
++    // Minutes between two rings, the system default is used when not set
++    minutes = mReminderSnoozeConf.value(0).toInt(&ok);
++    if (ok && minutes > 0 && minutes < MINUTES_PER_DAY) {
++        reminder.snooze = minutes * 60;
++    }
++    return reminder;
+ }
+ 
+ void CDBirthdayController::onReminderSettingsChanged()
+ {
+-    const int reminder = configuredReminder();
++    const BirthdayReminder reminder = configuredReminder();
+ 
+     if (reminder != mCalendar.reminder()) {
+         mCalendar.setReminder(reminder);
+diff --git a/plugins/birthday/cdbirthdaycontroller.h b/plugins/birthday/cdbirthdaycontroller.h
+index b801a6b..616195b 100644
+--- a/plugins/birthday/cdbirthdaycontroller.h
++++ b/plugins/birthday/cdbirthdaycontroller.h
+@@ -68,7 +68,7 @@ private:
+     static QString stampFilePath();
+     static bool stampFileUpToDate();
+ 
+-    int configuredReminder() const;
++    BirthdayReminder configuredReminder() const;
+     void fetchContacts(const QContactFilter &filter, SyncMode mode);
+     void updateBirthdays(const QList<QContact> &changedBirthdays);
+     void syncBirthdays(const QList<QContact> &birthdayContacts);
+@@ -82,6 +82,7 @@ private:
+     QTimer mReminderTimer;
+     MDConfItem mReminderEnabledConf;
+     MDConfItem mReminderTimeConf;
++    MDConfItem mReminderSnoozeConf;
+     SyncMode mSyncMode;
+     bool mUpdateAllPending;
+ };
+-- 
+2.50.1
+

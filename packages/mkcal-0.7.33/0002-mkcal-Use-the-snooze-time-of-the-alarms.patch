@@ -1,0 +1,94 @@
+From 04610f2c1a61c3709348fb9b06c3cdc1581151ad Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Thu, 17 Dec 2026 14:27:17 +0100
+Subject: [PATCH 2/4] [mkcal] Use the snooze time of the alarms
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/alarmhandler.cpp | 26 ++++++++++++++++++++------
+ 1 file changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/src/alarmhandler.cpp b/src/alarmhandler.cpp
+index ba79413..08efbac 100644
+--- a/src/alarmhandler.cpp
++++ b/src/alarmhandler.cpp
+@@ -54,7 +54,7 @@ bool AlarmHandler::clearAlarms(const QString &notebookUid, const QString &uid)
+     }
+ 
+     QMap<QString, QVariant> query;
+-    query["APPLICATION"] = "libextendedkcal";
++    query["PLUGIN"] = "libCalendarReminder";
+     query["notebook"] = notebookUid;
+     if (!uid.isEmpty()) {
+         query["uid"] = uid;
+@@ -94,7 +94,7 @@ static bool cancelAlarms(const QSet<QPair<QString, QString>> &uids)
+     }
+ 
+     QMap<QString, QVariant> query;
+-    query["APPLICATION"] = "libextendedkcal";
++    query["PLUGIN"] = "libCalendarReminder";
+     QDBusReply<QList<QVariant> > reply = timed.query_sync(query);
+     if (!reply.isValid()) {
+         qCWarning(lcMkcal) << "cannot get alarm cookies" << timed.lastError();
+@@ -146,7 +146,7 @@ static QDateTime getNextOccurrence(const Recurrence *recurrence,
+     return match;
+ }
+ 
+-static void addAlarms(Timed::Event::List *events,
++static void addAlarms(Timed::Event::List *events, QMap<QString, int> *snoozes,
+                       const QString &notebookUid, const Incidence &incidence,
+                       const QDateTime &laterThan)
+ {
+@@ -199,7 +199,14 @@ static void addAlarms(Timed::Event::List *events,
+         }
+         e.setAttribute("TITLE", s);
+         e.setAttribute("PLUGIN", "libCalendarReminder");
+-        e.setAttribute("APPLICATION", "libextendedkcal");
++        // Timed stores the snooze time per application name.
++        QString application = QStringLiteral("libextendedkcal");
++        const int snooze = alarm->repeatCount() > 0 ? alarm->snoozeTime().asSeconds() : 0;
++        if (snooze >= 60) {
++            application += QStringLiteral(".snooze.%1").arg(snooze);
++            snoozes->insert(application, snooze);
++        }
++        e.setAttribute("APPLICATION", application);
+         //e.setAttribute( "translation", "organiser" );
+         // This really has to exist or code is badly broken
+         Q_ASSERT(!incidence.uid().isEmpty());
+@@ -279,6 +286,7 @@ bool AlarmHandler::setupAlarms(const QSet<QPair<QString, QString>> &uids)
+ 
+     const QDateTime now = QDateTime::currentDateTime();
+     Timed::Event::List events;
++    QMap<QString, int> snoozes;
+     for (QSet<QPair<QString, QString>>::ConstIterator it = uids.constBegin();
+          it != uids.constEnd(); it++) {
+         Incidence::List list = incidencesWithAlarms(it->first, it->second);
+@@ -292,10 +300,10 @@ bool AlarmHandler::setupAlarms(const QSet<QPair<QString, QString>> &uids)
+         for (Incidence::List::ConstIterator inc = list.constBegin();
+              inc != list.constEnd(); inc++) {
+             if ((*inc)->recurs()) {
+-                addAlarms(&events, it->first, **inc,
++                addAlarms(&events, &snoozes, it->first, **inc,
+                           getNextOccurrence((*inc)->recurrence(), now, recurrenceIds));
+             } else {
+-                addAlarms(&events, it->first, **inc, now);
++                addAlarms(&events, &snoozes, it->first, **inc, now);
+             }
+         }
+     }
+@@ -306,6 +314,12 @@ bool AlarmHandler::setupAlarms(const QSet<QPair<QString, QString>> &uids)
+                                << "alarm interface is not valid" << timed.lastError();
+             return false;
+         }
++        for (QMap<QString, int>::ConstIterator it = snoozes.constBegin(); it != snoozes.constEnd(); ++it) {
++            QDBusReply<bool> reply = timed.set_app_snooze_sync(it.key(), it.value());
++            if (!reply.isValid() || !reply.value()) {
++                qCWarning(lcMkcal) << "cannot set snooze time" << it.value() << timed.lastError();
++            }
++        }
+         QDBusReply < QList<QVariant> > reply = timed.add_events_sync(events);
+         if (reply.isValid()) {
+             foreach (QVariant v, reply.value()) {
+-- 
+2.50.1
+
